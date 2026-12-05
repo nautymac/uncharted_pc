@@ -177,6 +177,8 @@ Presenter::~Presenter() {
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());
+    DestroyLumaProbe(luma_probe);
+    DestroyLumaProbe(shown_probe);
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
@@ -422,6 +424,198 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
         }
         vmaDestroyBuffer(allocator, buffer, allocation);
     });
+}
+
+// bbport diagnosis: BB_FRAME_LUMA_LOG=1 (Presenter::LumaProbe): the presented frame scaled to a
+// small picture by a blit, copied to a host buffer and averaged once the GPU has finished it.
+namespace {
+constexpr u32 LumaProbeWidth = 128, LumaProbeHeight = 36;
+
+bool LumaProbeWanted() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_FRAME_LUMA_LOG");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+} // namespace
+
+void Presenter::RecordLumaProbe(LumaProbe& probe, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
+                                vk::Image source, u32 width, u32 height) {
+    if (!LumaProbeWanted() || probe.failed || width == 0 || height == 0) {
+        return;
+    }
+    const auto allocator = instance.GetAllocator();
+    if (!probe.image) {
+        const VkImageCreateInfo image_ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {LumaProbeWidth, LumaProbeHeight, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        };
+        const VmaAllocationCreateInfo image_alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VkImage image{};
+        if (vmaCreateImage(allocator, &image_ci, &image_alloc, &image, &probe.allocation,
+                           nullptr) != VK_SUCCESS) {
+            probe.failed = true;
+            std::printf("%s: no probe image; off\n", probe.name);
+            return;
+        }
+        probe.image = vk::Image{image};
+        for (auto& slot : probe.slots) {
+            const VkBufferCreateInfo buffer_ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                               .size = LumaProbeWidth * LumaProbeHeight * 4,
+                                               .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            const VmaAllocationCreateInfo alloc_ci{
+                .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+            VmaAllocationInfo info{};
+            if (vmaCreateBuffer(allocator, &buffer_ci, &alloc_ci, &slot.buffer, &slot.allocation,
+                                &info) != VK_SUCCESS) {
+                probe.failed = true;
+                std::printf("%s: no host buffer; off\n", probe.name);
+                return;
+            }
+            slot.mapped = info.pMappedData;
+        }
+        std::printf("%s: every presented frame's mean brightness (%ux%u samples, left and "
+                    "right halves) in the log\n", probe.name, LumaProbeWidth, LumaProbeHeight);
+    }
+    auto& slot = probe.slots[probe.next];
+    if (slot.pending) {
+        ++probe.frames; // all four in flight: this frame is counted but not measured
+        return;
+    }
+    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const vk::ImageMemoryBarrier to_dst{
+        .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = probe.image,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, to_dst);
+    const vk::ImageBlit blit{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffsets = {{vk::Offset3D{0, 0, 0}, vk::Offset3D{s32(width), s32(height), 1}}},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffsets = {{vk::Offset3D{0, 0, 0},
+                        vk::Offset3D{s32(LumaProbeWidth), s32(LumaProbeHeight), 1}}},
+    };
+    cmdbuf.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, probe.image,
+                     vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+    const vk::ImageMemoryBarrier to_src{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = probe.image,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, to_src);
+    cmdbuf.copyImageToBuffer(probe.image, vk::ImageLayout::eTransferSrcOptimal,
+                             vk::Buffer(slot.buffer),
+                             vk::BufferImageCopy{
+                                 .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                 .imageExtent = {LumaProbeWidth, LumaProbeHeight, 1},
+                             });
+    const vk::BufferMemoryBarrier to_host{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eHostRead,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = vk::Buffer(slot.buffer),
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+                           vk::DependencyFlagBits::eByRegion, {}, to_host, {});
+    slot.tick = scheduler.CurrentTick();
+    slot.frame = probe.frames++;
+    slot.time = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+    slot.pending = true;
+    probe.next = (probe.next + 1) % u32(probe.slots.size());
+}
+
+void Presenter::ConsumeLumaProbes(LumaProbe& probe, Scheduler& scheduler) {
+    if (!probe.image) {
+        return;
+    }
+    for (u32 i = 0; i < u32(probe.slots.size()); ++i) {
+        auto& slot = probe.slots[(probe.next + i) % u32(probe.slots.size())];
+        if (!slot.pending || !scheduler.IsFree(slot.tick)) {
+            continue;
+        }
+        slot.pending = false;
+        vmaInvalidateAllocation(instance.GetAllocator(), slot.allocation, 0, VK_WHOLE_SIZE);
+        const u8* px = static_cast<const u8*>(slot.mapped);
+        double sum[2] = {0.0, 0.0};
+        for (u32 y = 0; y < LumaProbeHeight; ++y) {
+            for (u32 x = 0; x < LumaProbeWidth; ++x, px += 4) {
+                sum[x < LumaProbeWidth / 2 ? 0 : 1] += 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+            }
+        }
+        const double n = double(LumaProbeWidth / 2) * LumaProbeHeight;
+        std::printf("%s: t=%.4f n=%u L=%.1f R=%.1f\n", probe.name, slot.time, slot.frame,
+                    sum[0] / n, sum[1] / n);
+        // The picture kept; a frame suddenly a fifth darker than the one before: both written out.
+        const u32 h = probe.history_count % u32(probe.history.size());
+        const u32 prev = (h + u32(probe.history.size()) - 1) % u32(probe.history.size());
+        auto& keep = probe.history[h];
+        keep.assign(static_cast<const u8*>(slot.mapped),
+                    static_cast<const u8*>(slot.mapped) + LumaProbeWidth * LumaProbeHeight * 4);
+        probe.history_frames[h] = slot.frame;
+        probe.history_luma[h] = sum[0] / n;
+        if (probe.history_count > 0 && probe.history_luma[prev] > 20.0 &&
+            probe.history_luma[h] < 0.8 * probe.history_luma[prev] && probe.dumps < 24) {
+            const char* dir = std::getenv("BB_DUMP_DIR");
+            for (const auto& [which, index] : {std::pair{"prev", prev}, std::pair{"cur", h}}) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/%s_dip%02u_f%u_%s.ppm",
+                              dir && *dir ? dir : "out/dump", probe.file_tag, probe.dumps,
+                              probe.history_frames[index], which);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fprintf(f, "P6\n%u %u\n255\n", LumaProbeWidth, LumaProbeHeight);
+                    const auto& pixels = probe.history[index];
+                    for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                        std::fwrite(&pixels[i], 1, 3, f);
+                    }
+                    std::fclose(f);
+                }
+            }
+            std::printf("%s: dip %u at frame %u (%.1f after %.1f) written out\n", probe.name,
+                        probe.dumps, slot.frame, probe.history_luma[h], probe.history_luma[prev]);
+            ++probe.dumps;
+        }
+        ++probe.history_count;
+    }
+}
+
+void Presenter::DestroyLumaProbe(LumaProbe& probe) {
+    const auto allocator = instance.GetAllocator();
+    for (auto& slot : probe.slots) {
+        if (slot.buffer) {
+            vmaDestroyBuffer(allocator, slot.buffer, slot.allocation);
+            slot.buffer = nullptr;
+        }
+    }
+    if (probe.image) {
+        vmaDestroyImage(allocator, probe.image, probe.allocation);
+        probe.image = nullptr;
+    }
 }
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
@@ -959,6 +1153,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
+        // bbport diagnosis: BB_FRAME_LUMA_LOG=1: the game frame's brightness (RecordLumaProbe).
+        if (last) {
+            ConsumeLumaProbes(luma_probe, scheduler);
+            RecordLumaProbe(luma_probe, scheduler, cmdbuf, image, frame->width, frame->height);
+        }
         const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
         cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
         const vk::MemoryBarrier clear_done{
@@ -1045,6 +1244,41 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
         const auto back = scheduler.CommandBuffer();
         SubmitInfo copy_out{};
         sr_output->RecordCopyOut(back, swapchain_image, copy_out);
+        // bbport diagnosis: BB_FRAME_LUMA_LOG=1: the picture as presented, after the weave
+        // ("Frame shown"), beside the frame as composed ("Frame luma").
+        if (last && LumaProbeWanted()) {
+            const vk::ImageSubresourceRange shown_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+            const vk::Extent2D shown_extent = swapchain.GetExtent();
+            const vk::ImageMemoryBarrier to_read{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::ePresentSrcKHR,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = shown_range,
+            };
+            back.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                 vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                                 {}, {}, to_read);
+            ConsumeLumaProbes(shown_probe, scheduler);
+            RecordLumaProbe(shown_probe, scheduler, back, swapchain_image, shown_extent.width,
+                            shown_extent.height);
+            const vk::ImageMemoryBarrier to_present{
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = shown_range,
+            };
+            back.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                 vk::PipelineStageFlagBits::eBottomOfPipe,
+                                 vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+        }
         copy_out.AddSignal(swapchain.GetPresentReadySemaphore());
         if (last) {
             copy_out.AddSignal(frame->present_done);

@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include <vk_mem_alloc.h>
@@ -952,6 +953,21 @@ void TextureCache::UpdateButtonPrompts() {
     }
 }
 
+// bbport diagnosis (BB_FRAME_LUMA_LOG=1, with the presenter's frame brightness log): what happens
+// to the game's display buffers in the cache, with the same clock as the brightness lines.
+static bool FrameLogWanted() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_FRAME_LUMA_LOG");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+static double FrameLogNow() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 void TextureCache::RefreshImage(Image& image) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
@@ -1047,6 +1063,17 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    // bbport diagnosis: a display buffer filled from guest memory shows whatever that memory
+    // holds (an older picture, or none) until the game draws into it again.
+    if (FrameLogWanted() && Vulkan::FrameCapture::IsDisplayBuffer(image.info.guest_address)) {
+        std::printf("Display buffer upload: t=%.4f %llx %ux%u copies %zu cpu_dirty %d maybe %d "
+                    "gpu_modified %d gpu_dirty %d\n",
+                    FrameLogNow(), static_cast<unsigned long long>(image.info.guest_address),
+                    image.info.size.width, image.info.size.height, image_copies.size(),
+                    int(True(image.flags & ImageFlagBits::CpuDirty)),
+                    int(True(image.flags & ImageFlagBits::MaybeCpuDirty)), int(is_gpu_modified),
+                    int(is_gpu_dirty));
+    }
     runtime.UploadImage(&image, buffer, image_copies);
     ReplaceButtonPrompts(runtime, image);
 }
@@ -1389,6 +1416,13 @@ void TextureCache::GarbageCollectImages() {
             // had meanwhile stored there (e.g. its heap after unloading an area).
             DownloadImageMemory(image_id, true);
             ++gc_downloads;
+        }
+        if (FrameLogWanted() && Vulkan::FrameCapture::IsDisplayBuffer(image.info.guest_address)) {
+            std::printf("Display buffer evicted: t=%.4f %llx written back %d (tick %llu, last use "
+                        "%llu)\n", FrameLogNow(),
+                        static_cast<unsigned long long>(image.info.guest_address), int(download),
+                        static_cast<unsigned long long>(gc_tick),
+                        static_cast<unsigned long long>(image.lru_touched_tick));
         }
         ++gc_evictions;
         FreeImage(image_id);

@@ -184,7 +184,14 @@ void StereoAutoConvergence::OnDisplayPass(const CameraMotion& camera) {
     if (!on) {
         active = false;
     }
-    s.stereo_convergence_live = on && active ? convergence : s.stereo_convergence.load();
+    // Diagnosis: BB_STEREO_AUTO_PROBE_ONLY=1 measures as usual but never moves the convergence
+    // (separates the probe's GPU work from the effect of a changing convergence).
+    static const bool probe_only = [] {
+        const char* env = std::getenv("BB_STEREO_AUTO_PROBE_ONLY");
+        return env && env[0] == '1';
+    }();
+    s.stereo_convergence_live =
+        on && active && !probe_only ? convergence : s.stereo_convergence.load();
 }
 
 void StereoAutoConvergence::Record(VideoCore::Image& depth, std::array<float, 2> depth_to_view,

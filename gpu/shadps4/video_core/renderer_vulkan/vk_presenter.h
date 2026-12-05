@@ -173,6 +173,43 @@ private:
     std::unique_ptr<SrOutput> sr_output;
     std::chrono::steady_clock::time_point last_game_present{};
     std::atomic<double> game_frame_ms{16.7}; ///< written by the present thread
+
+    /// bbport diagnosis: BB_FRAME_LUMA_LOG=1: the mean brightness of every presented game frame
+    /// (its left and right halves: the two eyes of a side-by-side picture) in the log, read back
+    /// a few frames later without waiting, for finding brief dark frames without a screen
+    /// recording (it works with the window covered). Present thread.
+    struct LumaProbe {
+        struct Slot {
+            VkBuffer buffer{};
+            VmaAllocation allocation{};
+            void* mapped = nullptr;
+            u64 tick = 0;
+            u32 frame = 0;
+            double time = 0.0;
+            bool pending = false;
+        };
+        const char* name = "Frame luma"; ///< the log line's label
+        const char* file_tag = "luma";   ///< the dump files' name
+        vk::Image image{};
+        VmaAllocation allocation{};
+        std::array<Slot, 4> slots{};
+        u32 next = 0;
+        u32 frames = 0;
+        bool failed = false;
+        /// The last measured pictures (the small ones), so a sudden dark frame and the frame
+        /// before it can be written out (BB_DUMP_DIR/<file_tag>_dip<n>_f<frame>_{prev,cur}.ppm).
+        std::array<std::vector<u8>, 8> history{};
+        std::array<u32, 8> history_frames{};
+        std::array<double, 8> history_luma{};
+        u32 history_count = 0;
+        u32 dumps = 0;
+    };
+    LumaProbe luma_probe{};                                             ///< the frame as composed
+    LumaProbe shown_probe{.name = "Frame shown", .file_tag = "shown"}; ///< the swapchain image as presented
+    void RecordLumaProbe(LumaProbe& probe, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
+                         vk::Image source, u32 width, u32 height);
+    void ConsumeLumaProbes(LumaProbe& probe, Scheduler& scheduler);
+    void DestroyLumaProbe(LumaProbe& probe);
 };
 
 } // namespace Vulkan
